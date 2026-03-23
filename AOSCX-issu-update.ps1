@@ -28,15 +28,6 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
-$script:IssuStageNames = @(
-    'Initiate ISSU',
-    'Validate System Readiness',
-    'Upgrade Standby and Member Modules',
-    'Upgrade Line Module Services',
-    'Prepare for Switchover',
-    'Finalize Upgrade',
-    'ISSU Complete'
-)
 
 function Restart-UnderPwshIfAvailable {
     if ($NoRelaunch) { return }
@@ -244,29 +235,6 @@ function New-ArubaSession {
     return New-Object Microsoft.PowerShell.Commands.WebRequestSession
 }
 
-function Test-ArubaSuccessStatus {
-    param([int]$StatusCode)
-
-    return ($StatusCode -ge 200 -and $StatusCode -lt 300)
-}
-
-function Assert-ArubaSuccess {
-    param(
-        [Parameter(Mandatory = $true)][string]$Action,
-        [Parameter(Mandatory = $true)]$Response
-    )
-
-    if (Test-ArubaSuccessStatus -StatusCode $Response.StatusCode) {
-        return
-    }
-
-    if ($Response.Body) {
-        throw "$Action failed: HTTP $($Response.StatusCode)`n$($Response.Body)"
-    }
-
-    throw "$Action failed: HTTP $($Response.StatusCode)"
-}
-
 function Invoke-ArubaLogin {
     param(
         [Parameter(Mandatory = $true)][string]$BaseUrl,
@@ -279,7 +247,13 @@ function Invoke-ArubaLogin {
     $body = "username=$([uri]::EscapeDataString($Username))&password=$([uri]::EscapeDataString($Password))"
 
     $resp = Invoke-ArubaRequest -Method Post -Uri $loginUri -Session $Session -Body $body -ContentType "application/x-www-form-urlencoded"
-    Assert-ArubaSuccess -Action 'Login' -Response $resp
+
+    if ($resp.StatusCode -lt 200 -or $resp.StatusCode -ge 300) {
+        if ($resp.Body) {
+            throw "Login failed: HTTP $($resp.StatusCode)`n$($resp.Body)"
+        }
+        throw "Login failed: HTTP $($resp.StatusCode)"
+    }
 }
 
 function Invoke-ArubaLogout {
@@ -307,30 +281,6 @@ function Reconnect-ArubaSession {
     return $newSession
 }
 
-function Reset-ArubaRecoveryState {
-    param(
-        [Parameter(Mandatory = $true)][string]$BaseUrl,
-        [Parameter(Mandatory = $true)][string]$Username,
-        [Parameter(Mandatory = $true)][string]$Password
-    )
-
-    return [pscustomobject]@{
-        Session             = (Reconnect-ArubaSession -BaseUrl $BaseUrl -Username $Username -Password $Password)
-        ConsecutiveFailures = 0
-        BackoffSeconds      = 5
-    }
-}
-
-function Step-ArubaBackoff {
-    param(
-        [Parameter(Mandatory = $true)][int]$BackoffSeconds,
-        [Parameter(Mandatory = $true)][int]$MaxBackoffSeconds
-    )
-
-    Start-Sleep -Seconds $BackoffSeconds
-    return [Math]::Min($BackoffSeconds * 2, $MaxBackoffSeconds)
-}
-
 function Invoke-ArubaCliCommand {
     param(
         [Parameter(Mandatory = $true)][string]$BaseUrl,
@@ -341,7 +291,12 @@ function Invoke-ArubaCliCommand {
     $json = @{ cmd = $Command } | ConvertTo-Json -Compress
     $resp = Invoke-ArubaRequest -Method Post -Uri "$BaseUrl/cli" -Session $Session -Body $json -ContentType "application/json"
 
-    Assert-ArubaSuccess -Action 'CLI command' -Response $resp
+    if ($resp.StatusCode -lt 200 -or $resp.StatusCode -ge 300) {
+        if ($resp.Body) {
+            throw "CLI command failed: HTTP $($resp.StatusCode)`n$($resp.Body)"
+        }
+        throw "CLI command failed: HTTP $($resp.StatusCode)"
+    }
 
     return [string]$resp.Body
 }
@@ -515,7 +470,16 @@ function Test-IssuComplete {
 function Get-IssuProgressSummary {
     param([Parameter(Mandatory = $true)]$Status)
 
-    $stages = $script:IssuStageNames
+    $stages = @(
+        'Initiate ISSU',
+        'Validate System Readiness',
+        'Upgrade Standby and Member Modules',
+        'Upgrade Line Module Services',
+        'Prepare for Switchover',
+        'Finalize Upgrade',
+        'ISSU Complete'
+    )
+
     $items = @(Get-IssuProgressItems -Status $Status)
     $currentStep = 1
     $stepName = $stages[0]
@@ -614,7 +578,12 @@ function Invoke-IssuStart {
     $json = $payload | ConvertTo-Json -Depth 6 -Compress
     $resp = Invoke-ArubaRequest -Method Put -Uri "$BaseUrl/system/issu" -Session $Session -Body $json -ContentType "application/json"
 
-    Assert-ArubaSuccess -Action 'ISSU start' -Response $resp
+    if ($resp.StatusCode -lt 200 -or $resp.StatusCode -ge 300) {
+        if ($resp.Body) {
+            throw "ISSU start failed: HTTP $($resp.StatusCode)`n$($resp.Body)"
+        }
+        throw "ISSU start failed: HTTP $($resp.StatusCode)"
+    }
 }
 
 function Confirm-Issu {
@@ -630,7 +599,12 @@ function Confirm-Issu {
     $json = $payload | ConvertTo-Json -Depth 4 -Compress
     $resp = Invoke-ArubaRequest -Method Put -Uri "$BaseUrl/system/issu" -Session $Session -Body $json -ContentType "application/json"
 
-    Assert-ArubaSuccess -Action 'ISSU confirm' -Response $resp
+    if ($resp.StatusCode -lt 200 -or $resp.StatusCode -ge 300) {
+        if ($resp.Body) {
+            throw "ISSU confirm failed: HTTP $($resp.StatusCode)`n$($resp.Body)"
+        }
+        throw "ISSU confirm failed: HTTP $($resp.StatusCode)"
+    }
 }
 
 function Wait-For-IssuConfirm {
@@ -952,35 +926,41 @@ function Invoke-SingleSwitchWorkflow {
                 }
 
                 if (Is-AuthRejected -StatusCode $raw.StatusCode -Body $raw.Body -Message $null) {
-                    $backoffSeconds = Step-ArubaBackoff -BackoffSeconds $backoffSeconds -MaxBackoffSeconds $maxBackoffSeconds
-                    $recovery = Reset-ArubaRecoveryState -BaseUrl $baseUrl -Username $Username -Password $Password
-                    $session = $recovery.Session
-                    $consecutiveFailures = $recovery.ConsecutiveFailures
-                    $backoffSeconds = $recovery.BackoffSeconds
+                    Start-Sleep -Seconds $backoffSeconds
+                    $backoffSeconds = [Math]::Min($backoffSeconds * 2, $maxBackoffSeconds)
+                    $session = Reconnect-ArubaSession -BaseUrl $baseUrl -Username $Username -Password $Password
+                    $consecutiveFailures = 0
                     continue
                 }
 
-                if ($raw.StatusCode -ge 500 -and $raw.StatusCode -lt 600 -and -not $switchoverSeen) {
+                if ($raw.StatusCode -ge 500 -and $raw.StatusCode -lt 600) {
+                    if (-not $switchoverSeen) {
+                        continue
+                    }
+
+                    $consecutiveFailures++
+                    if ($consecutiveFailures -ge $maxFailuresBeforeReconnect) {
+                        $session = Reconnect-ArubaSession -BaseUrl $baseUrl -Username $Username -Password $Password
+                        $consecutiveFailures = 0
+                        $backoffSeconds = 5
+                    }
                     continue
                 }
 
                 $consecutiveFailures++
                 if ($consecutiveFailures -ge $maxFailuresBeforeReconnect) {
-                    $recovery = Reset-ArubaRecoveryState -BaseUrl $baseUrl -Username $Username -Password $Password
-                    $session = $recovery.Session
-                    $consecutiveFailures = $recovery.ConsecutiveFailures
-                    $backoffSeconds = $recovery.BackoffSeconds
+                    $session = Reconnect-ArubaSession -BaseUrl $baseUrl -Username $Username -Password $Password
+                    $consecutiveFailures = 0
+                    $backoffSeconds = 5
                 }
-                continue
             }
             catch {
                 $msg = $_.Exception.Message
                 if (Is-AuthRejected -StatusCode 0 -Body $null -Message $msg) {
-                    $backoffSeconds = Step-ArubaBackoff -BackoffSeconds $backoffSeconds -MaxBackoffSeconds $maxBackoffSeconds
-                    $recovery = Reset-ArubaRecoveryState -BaseUrl $baseUrl -Username $Username -Password $Password
-                    $session = $recovery.Session
-                    $consecutiveFailures = $recovery.ConsecutiveFailures
-                    $backoffSeconds = $recovery.BackoffSeconds
+                    Start-Sleep -Seconds $backoffSeconds
+                    $backoffSeconds = [Math]::Min($backoffSeconds * 2, $maxBackoffSeconds)
+                    $session = Reconnect-ArubaSession -BaseUrl $baseUrl -Username $Username -Password $Password
+                    $consecutiveFailures = 0
                     continue
                 }
 
@@ -990,15 +970,14 @@ function Invoke-SingleSwitchWorkflow {
 
                 $consecutiveFailures++
                 if ($consecutiveFailures -ge $maxFailuresBeforeReconnect) {
-                    $recovery = Reset-ArubaRecoveryState -BaseUrl $baseUrl -Username $Username -Password $Password
-                    $session = $recovery.Session
-                    $consecutiveFailures = $recovery.ConsecutiveFailures
-                    $backoffSeconds = $recovery.BackoffSeconds
+                    $session = Reconnect-ArubaSession -BaseUrl $baseUrl -Username $Username -Password $Password
+                    $consecutiveFailures = 0
+                    $backoffSeconds = 5
                 }
                 else {
-                    $backoffSeconds = Step-ArubaBackoff -BackoffSeconds $backoffSeconds -MaxBackoffSeconds $maxBackoffSeconds
+                    Start-Sleep -Seconds $backoffSeconds
+                    $backoffSeconds = [Math]::Min($backoffSeconds * 2, $maxBackoffSeconds)
                 }
-                continue
             }
         }
 
